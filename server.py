@@ -2,7 +2,8 @@ import hashlib,hmac,json,os,re,secrets,sqlite3,time
 from http.server import ThreadingHTTPServer,BaseHTTPRequestHandler
 from urllib.parse import urlparse,parse_qs
 os.makedirs('media',exist_ok=True)
-TYPES={'image/jpeg':'jpg','image/png':'png','image/webp':'webp','video/mp4':'mp4','video/webm':'webm','video/3gpp':'3gp'}
+TYPES={'image/jpeg':'jpg','image/png':'png','image/webp':'webp','video/mp4':'mp4','video/webm':'webm','video/3gpp':'3gp','audio/webm':'weba','audio/mp4':'m4a'}
+SIG={};DIR=os.path.dirname(os.path.abspath(__file__))
 def db():
     c=sqlite3.connect('data.db',timeout=10);c.row_factory=sqlite3.Row;return c
 with db() as c: c.executescript('''
@@ -12,6 +13,10 @@ create table if not exists messages(id integer primary key,src int,dst int,text 
 create table if not exists posts(id integer primary key,uid int,kind text,file text,caption text,at int);
 create table if not exists likes(post int,uid int,primary key(post,uid));
 create table if not exists comments(id integer primary key,post int,uid int,text text);''')
+with db() as c:
+    for col in('users add avatar text','users add bio text','messages add kind text','messages add file text'):
+        try: c.execute('alter table '+col)
+        except sqlite3.OperationalError: pass
 def pw(p,s): return hashlib.pbkdf2_hmac('sha256',p.encode(),s,200000)
 class Err(Exception): pass
 class H(BaseHTTPRequestHandler):
@@ -48,6 +53,12 @@ class H(BaseHTTPRequestHandler):
     def run(s):
         u=urlparse(s.path);q={k:v[0] for k,v in parse_qs(u.query).items()}
         if u.path.startswith('/media/'): return s.media(u.path[7:])
+        if u.path=='/version':
+            f=os.path.join(DIR,'version.txt');return s.out(200,{'version':int(open(f).read()) if os.path.isfile(f) else 8})
+        if u.path=='/app.apk':
+            f=os.path.join(DIR,'app.apk')
+            if not os.path.isfile(f): return s.out(404,{'error':'нет файла'})
+            b=open(f,'rb').read();s.send_response(200);s.send_header('Content-Type','application/vnd.android.package-archive');s.send_header('Content-Length',str(len(b)));s.end_headers();return s.wfile.write(b)
         c=db()
         try:
             with c: r=s.api(c,u.path,q)
@@ -63,16 +74,22 @@ class H(BaseHTTPRequestHandler):
         me=row['uid'] if row else None
         if path=='/upload':
             if not me: raise Err('Войдите заново')
-            ext=TYPES.get(s.headers.get('Content-Type'))
-            if not ext or q['kind'] not in('story','post'): raise Err('Нужно фото или видео (jpg, png, webp, mp4, webm)')
+            ctype=s.headers.get('Content-Type','').split(';')[0];ext=TYPES.get(ctype);kind=q['kind']
+            if not ext or kind not in('story','post','avatar','image','video','voice','circle'): raise Err('Такой файл не поддерживается')
+            if kind in('avatar','image') and not ctype.startswith('image'): raise Err('Нужно фото')
             name=secrets.token_hex(16)+'.'+ext
             with open('media/'+name,'wb') as f:
                 while n:
                     x=s.rfile.read(min(n,65536))
                     if not x: raise Err('Загрузка прервана')
                     f.write(x);n-=len(x)
-            c.execute('insert into posts(uid,kind,file,caption,at) values(?,?,?,?,?)',(me,q['kind'],name,q.get('caption','')[:300],int(time.time())));return {}
-        if n>20000: raise Err('Слишком длинный запрос')
+            if kind=='avatar': c.execute('update users set avatar=? where id=?',(name,me))
+            elif kind in('story','post'): c.execute('insert into posts(uid,kind,file,caption,at) values(?,?,?,?,?)',(me,kind,name,q.get('caption','')[:300],int(time.time())))
+            else:
+                label={'image':'📷 Фото','video':'🎬 Видео','voice':'🎤 Голосовое','circle':'⭕ Кружок'}[kind]
+                c.execute('insert into messages(src,dst,text,at,kind,file) values(?,?,?,?,?,?)',(me,int(q['peer']),label,int(time.time()),kind,name))
+            return {}
+        if n>60000: raise Err('Слишком длинный запрос')
         d=json.loads(s.rfile.read(n) or b'{}')
         if path in('/register','/login'):
             name=d['name'].strip().lower();p=d['password']
@@ -88,7 +105,21 @@ class H(BaseHTTPRequestHandler):
         if not me: raise Err('Войдите заново')
         rows=lambda sql,*a:[dict(r) for r in c.execute(sql,a)]
         if path=='/logout': c.execute('delete from sessions where token=?',(token,));return {}
-        if path=='/users': return rows('''select id,name,(select text from messages where (src=u.id and dst=?1) or (src=?1 and dst=u.id) order by id desc limit 1) last
+        if path=='/me':
+            if s.command=='POST': c.execute('update users set bio=? where id=?',(d['bio'][:200],me))
+            return rows('select name,avatar,bio from users where id=?',me)[0]
+        if path=='/password':
+            x=c.execute('select * from users where id=?',(me,)).fetchone()
+            if not hmac.compare_digest(x['hash'],pw(d['old'],x['salt'])): raise Err('Старый пароль неверный')
+            if len(d['new'])<6: raise Err('Пароль: минимум 6 символов')
+            salt=os.urandom(16);c.execute('update users set salt=?,hash=? where id=?',(salt,pw(d['new'],salt),me))
+            c.execute('delete from sessions where uid=? and token!=?',(me,token));return {}
+        if path=='/signal' and s.command=='POST':
+            box=SIG.setdefault(int(d['peer']),[])
+            if len(box)<20: box.append({'from':me,'name':c.execute('select name from users where id=?',(me,)).fetchone()['name'],'data':d['data'],'at':time.time()})
+            return {}
+        if path=='/signal': return [x for x in SIG.pop(me,[]) if time.time()-x['at']<30]
+        if path=='/users': return rows('''select id,name,avatar,bio,(select text from messages where (src=u.id and dst=?1) or (src=?1 and dst=u.id) order by id desc limit 1) last
             from users u where id!=?1 and instr(name,?2) order by last is null,name limit 100''',me,q.get('q','').lower())
         if path=='/messages' and s.command=='GET':
             return rows('select * from messages where id>?3 and ((src=?1 and dst=?2) or (src=?2 and dst=?1)) order by id',me,int(q['peer']),int(q.get('after',0)))
@@ -98,7 +129,7 @@ class H(BaseHTTPRequestHandler):
             return {}
         if path in('/feed','/stories'):
             w="p.kind='post'" if path=='/feed' else "p.kind='story' and p.at>%d"%(time.time()-86400)
-            return rows(f'''select p.id,p.file,p.caption,u.name,(select count(*) from likes where post=p.id) likes,
+            return rows(f'''select p.id,p.file,p.caption,u.name,u.avatar,(select count(*) from likes where post=p.id) likes,
             exists(select 1 from likes where post=p.id and uid=?) liked,(select count(*) from comments where post=p.id) comments
             from posts p join users u on u.id=p.uid where {w} order by p.id desc limit 50''',me)
         if path=='/like':
